@@ -5,4 +5,4 @@ description: Switch the current Codex session to Hybrid Fast when explicitly sel
 
 # Hybrid Fast
 
-Set the active mode to Hybrid Fast until the user switches. Confirm with "Active mode is Hybrid Fast." For suitable tasks in authorized projects, use the local-worker MCP with `delegate_task` and `mode="fast"`. Codex coordinates and verifies the work.
+Set the active mode to Hybrid Fast until the user switches. Confirm with "Active mode is Hybrid Fast." Follow the shared `$local-worker` instructions and set TEC `profile="fast"` for delegated tasks.

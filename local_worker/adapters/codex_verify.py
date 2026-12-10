@@ -85,24 +85,37 @@ def codex_client(codex_path, queue, *, live=None):
                     return json.loads(response["content"][0]["text"])
 
                 backend = tool(5, "worker_status", {})
-                delegated = tool(6, "delegate_task", {"workdir": str(root),
-                                 "objective": "List authorized Python files in an empty temporary project",
-                                 "acceptance": ["Report the empty project"], "permissions": "read"})
+                rejected = tool(6, "delegate_task", {"contract": {"version": "0.0"}})
+                if rejected["tec"]["status"] != "rejected":
+                    raise RuntimeError("Missing structured contract rejection")
+                delegated = tool(7, "delegate_task", {"contract": {
+                    "version": "1.0", "task_type": "inspect", "profile": "fast", "permissions": "read",
+                    "objective": "List authorized Python files in an empty temporary project",
+                    "workspace": {"project": str(root), "snapshot_id": None},
+                    "scope": {"read": ["example.py"], "write": []},
+                    "dependencies": {"files": [], "tasks": []},
+                    "constraints": {"notes": [], "protected_tests": [], "allow_test_changes": []},
+                    "acceptance": [{"id": "listing", "description": "Review the reported file list",
+                                    "check": "review", "targets": []}],
+                    "validation": [], "budgets": {"timeout_seconds": 30, "max_iterations": 3},
+                    "deliverables": {"files": [], "patch": False},
+                }})
                 task_id = delegated["task_id"]
-                tool(7, "get_task_status", {"task_id": task_id})
-                tool(8, "cancel_task", {"task_id": task_id})
+                tool(8, "get_task_status", {"task_id": task_id})
+                tool(9, "cancel_task", {"task_id": task_id})
                 until = time.monotonic() + 8
                 while queue.state(task_id)["status"] not in TERMINAL and time.monotonic() < until:
                     time.sleep(0.1)
-                result = tool(9, "get_task_result", {"task_id": task_id})
-                if result["status"] not in TERMINAL or "elapsed_seconds" not in result:
+                result = tool(10, "get_task_result", {"task_id": task_id})
+                if result["status"] not in TERMINAL or result.get("tec", {}).get("version") != "1.0":
                     raise RuntimeError("The test job did not return its final result")
                 report = {"skill": available["local-worker"], "mode_skills": {
                               name: available[name] for name in SKILL_NAMES[1:]},
                           "tools_called": sorted(MCP_TOOLS),
-                          "backend": backend.get("ollama"), "test_job_status": result["status"]}
+                          "backend": backend.get("ollama"), "test_job_status": result["status"],
+                          "contract_version": result["tec"]["version"]}
                 if live:
-                    ids = count(10)
+                    ids = count(11)
                     report["live"] = live(lambda name, args: tool(next(ids), name, args))
                     report["verified"] = report["live"]["verified"]
                 return report

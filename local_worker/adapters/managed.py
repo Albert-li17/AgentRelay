@@ -105,6 +105,8 @@ def with_block(original, block, markers, old_block=None):
 def restore_text(original, record, markers):
     block = record["block"].encode()
     if marked_present(original, block, markers):
+        if record.get("restore_block"):
+            return original.replace(block, record["restore_block"].encode(), 1)
         addition = record["separator"].encode() + block
         if original.count(addition) != 1:
             addition = block
@@ -122,13 +124,20 @@ def restore_text(original, record, markers):
 class TextBlock:
     block: bytes
     markers: tuple[str, str]
+    previous: bytes | None = None
 
     def plan(self, original, record):
-        old = record["block"].encode() if record else None
+        old = record["block"].encode() if record else self.previous
         updated, separator = with_block(original, self.block, self.markers, old)
+        details = {"block": self.block.decode(), "separator": separator.decode()}
         if old and marked_present(original or b"", old, self.markers):
-            separator = record["separator"].encode()
-        return updated, {"block": self.block.decode(), "separator": separator.decode()}
+            if record:
+                details["separator"] = record["separator"]
+            else:
+                details["restore_block"] = old.decode()
+        if record and record.get("restore_block"):
+            details["restore_block"] = record["restore_block"]
+        return updated, details
 
     def restore(self, original, record):
         return restore_text(original, record, self.markers)

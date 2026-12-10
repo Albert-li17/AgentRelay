@@ -1,19 +1,12 @@
 ---
 name: local-worker
-description: In Hybrid Fast or Hybrid Deep, delegate coherent software tasks in authorized projects to local Qwen4 and verify the result.
+description: In Hybrid Fast or Hybrid Deep, delegate coherent software tasks under TEC 1.0 and verify the local Worker's patch and evidence.
 ---
 
 # Local Worker
 
-Codex is the orchestrator. Understand the user's requirements, choose the architecture, split the work, specify acceptance criteria, coordinate dependencies, resolve difficult reasoning problems, and perform final quality checks.
+The cloud agent plans, delegates, and integrates. The local Worker executes coherent implementation, testing, repair, inspection, or documentation tasks. Use the active session mode. Hybrid Fast is the default. Solo uses the cloud agent only.
 
-Qwen is the implementation worker. Prefer it for coherent tasks involving code search and reading, feature or UI implementation, file edits, data processing, writing and running tests, routine bug fixes, code review and integration, and documentation.
-
-Use the session's active mode. Default to Hybrid Fast if the user has not selected a mode. In Solo, perform the task in Codex without local Qwen delegation.
-
-1. Choose a complete module or subtask. Give Qwen the exact authorized directory, an objective, concrete acceptance criteria, and relevant path constraints. Use the lowest sufficient profile (`read`, `edit`, or `test`). For implementation and bug fixes, use `test` when authorized so Qwen can inspect, edit, run tests, diagnose failures, and retry within one task. The local operator maintains project scope with `local-worker authorize`.
-2. Call `delegate_task` with `mode="fast"` in Hybrid Fast or `mode="deep"` in Hybrid Deep. Keep the task ID and use `get_task_status` when progress affects a decision. Use `get_task_result` for final status, changed paths, tests, and the local patch path. Keep per-round metrics, tool traces, and full logs local.
-3. Review the patch against the acceptance criteria. The patch applies with `git apply -p2`. Inspect the relevant changes, verify against the current project with `git apply --check -p2`, and apply only through the user's authorized workflow. Coordinate pending edits before integrating. Run focused acceptance checks as needed. Prefer relevant excerpts and concise diagnostics. Keep full project dumps and logs local.
-4. Reuse verified work. Delegate a focused correction if Qwen can resolve the review findings independently. Codex takes over when Qwen is blocked, the result remains below the acceptance criteria, or architecture and integration require orchestration. Use `cancel_task` when the work is superseded or the user requests cancellation.
-
-If Codex can validate the result from a small patch and test evidence, avoid reconstructing work Qwen already completed.
+1. Submit `delegate_task(contract=…)` with TEC 1.0. Use the registered `contract` schema or refer to the AgentRelay documentation. Set `profile` to `fast` or `deep` and choose the least sufficient permission. Provide the authorized project, narrow read and write scopes, dependencies, constraints, checkable acceptance, expected files, and budgets. For tested changes, run the exact authorized test argv under `permissions="test"`. Include caller-owned tests for critical behavior and protect existing tests unless the user approves changes. Use flat arguments only with older MCP servers.
+2. Leave leased paths free of conflicting edits, including input files. Integrate and verify dependencies before delegation. Save the task ID and poll only when progress affects a decision. Cancel superseded work. Keep full logs local.
+3. Use `get_task_result` to review `tec` evidence and recovery details. Verify the current source, check the patch with `git apply --check -p2`, and independently run acceptance tests before integrating. Review partial work and delegate a focused correction when useful. Use cloud fallback only when needed and permitted. Keep local-only benchmarks local.

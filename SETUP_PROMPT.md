@@ -1,11 +1,9 @@
-# Agent setup prompt
+# Codex setup prompt
 
-Paste the following into your coding agent with the reviewed Local Worker checkout open or its path supplied.
+Paste this into Codex with the reviewed AgentRelay checkout open or its path supplied.
 
-> Install Local Worker from my reviewed local checkout. Read its README.md and identify the current coding agent and host environment. Use the built-in Codex or Claude Code adapter when applicable. For another MCP-compatible coding agent, use the generated local stdio configuration and preserve the client's normal permission prompts.
+> Install AgentRelay from my reviewed local checkout. Read README.md and identify the current Linux, WSL2, or VM environment. Confirm it has Python 3.10+ with venv and pip, system Git, prlimit, Bubblewrap, and libseccomp. Use the per-user installer and the CLI path it prints. Preserve the current Local Worker installation and any independently managed configuration. Ask before changing system packages or replacing a conflicting registration.
 >
-> Check that this is a Linux environment with a usable Bubblewrap and seccomp sandbox, Python 3.10+ with venv and pip, system Git, prlimit, and system Python. On macOS or Windows, use an existing Linux VM or WSL2 environment if available. If an OS dependency or sandbox capability is missing, tell me what the host needs and preserve its security controls. Use the per-user installer and the CLI path it prints. Keep the legacy Worker, existing client registrations, and user settings intact if there is a conflict. Ask before replacing a separate installation or installing system packages.
+> Check the local Ollama service on IPv4 loopback and list the installed models. Use the existing Fast and Deep model profiles when their models are available. Ask before downloading a model. Run doctor, self-test, and verify-codex. Run a live probe if the terminal can reach Ollama. Report which checks passed and which checks need the regular host terminal.
 >
-> Check the current local Ollama service and installed models. Use IPv4 loopback and an installed local Qwen model. Ask before downloading a model. Run the Worker's doctor and self-test, then run the native tool probe if local Ollama is reachable. Check the coding agent's MCP registration and mode skills. If the active session needs a restart, report the exact restart and verification steps. Report which checks passed and which checks need the regular host terminal.
->
-> Explain how to select Hybrid Fast, Hybrid Deep, and Solo in this agent. Keep repository authorization local and explicit. Only authorize directories and file patterns I name, using the lowest permission level that covers the requested work. Keep credentials, configuration backups, logs, tasks, and patches out of the checkout. Do not publish the repository.
+> Explain how to select Hybrid Fast, Hybrid Deep, and Solo. Use the TEC 1.0 contract for delegation. Keep project authorization local and explicit. Only authorize directories, file patterns, and fixed test commands I name. Keep runtime records and benchmark reports local. Restart Codex to load the installed global guidance and skills.

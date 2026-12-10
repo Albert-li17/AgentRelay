@@ -1,14 +1,18 @@
 """Whitelist-bounded snapshots and reviewable Git patches."""
+from contextlib import contextmanager
 import fnmatch
+import hashlib
+import io
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import stat
 import tempfile
+import time
 
 from .isolation import GIT_ENV, run, sandbox, system_tool
-from .settings import project_roots
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_SNAPSHOT = 64 * 1024 * 1024
@@ -26,6 +30,23 @@ SECRET_NAME = re.compile(
     r'(?:^|[_.-])(?:secret|secrets|credentials|password|passwords|token|tokens)(?:[_.-]|$)'
     r'|\.(?:pem|key|pfx|p12|jks|kdbx|keystore)$', re.IGNORECASE,
 )
+
+
+class PatchRejected(ValueError):
+    """Keep arbitrary Git stderr out of persistent diagnostics."""
+
+    def __init__(self, detail):
+        super().__init__(f"Correct the diff or use structured edits. {detail}")
+        match = re.search(r"corrupt patch at line \d+|patch does not apply", detail)
+        self.diagnostic = match.group() if match else "Git rejected the unified diff"
+
+
+def account_home():
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        home = os.environ.get("LOCAL_WORKER_PROJECT_HOME") or os.environ.get("HOME")
+    return Path(home).resolve() if home and Path(home).is_absolute() else None
 
 
 def forbidden(name):
@@ -54,12 +75,27 @@ def validate_patterns(patterns):
     return patterns
 
 
-def open_absolute_dir(path):
-    if not path.is_absolute():
-        raise ValueError("Project directory must be absolute")
-    handle = os.open("/", DIRECTORY_FLAGS)
+def workspace_path(raw):
+    """Normalize absolute path syntax without resolving links or traversing parents."""
+    path = Path(raw)
+    if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+        raise ValueError("Use a specific absolute directory without '..'")
+    parts_for(path.relative_to("/").as_posix())
+    home = account_home()
+    if home in path.parents and path.relative_to(home).parts[0].startswith("."):
+        raise ValueError("Private home directories are excluded")
+    return path
+
+
+def default_project_roots():
+    temp = Path(tempfile.gettempdir()).resolve()
+    return dict.fromkeys(path for path in (account_home(), temp, Path("/tmp")) if path and path != Path("/"))
+
+
+def open_directory(parent_fd, parts):
+    handle = os.dup(parent_fd)
     try:
-        for part in path.parts[1:]:
+        for part in parts:
             next_handle = os.open(part, DIRECTORY_FLAGS, dir_fd=handle)
             os.close(handle)
             handle = next_handle
@@ -69,34 +105,58 @@ def open_absolute_dir(path):
         raise
 
 
+def open_absolute_dir(path):
+    root = os.open("/", DIRECTORY_FLAGS)
+    try:
+        return open_directory(root, path.parts[1:])
+    finally:
+        os.close(root)
+
+
 def directory_identity(path):
     fd = open_absolute_dir(path)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.getuid():
-            raise ValueError("Project directory must belong to this user")
         return [info.st_dev, info.st_ino]
     finally:
         os.close(fd)
 
 
-def project_path(raw, *, verify=True, settings=None, data_dir=None):
-    path = Path(raw)
-    if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("Use an absolute project path without '..'")
-    if data_dir and (path.is_relative_to(data_dir) or data_dir.is_relative_to(path)):
-        raise ValueError("Worker data cannot be authorized as a project")
-    home = Path.home().resolve()
-    if path == home:
-        raise ValueError("Authorize a specific project beneath the home directory")
-    if home in path.parents and path.relative_to(home).parts[0].startswith("."):
-        raise ValueError("Choose a project outside hidden home directories")
-    parts_for(path.relative_to("/").as_posix())
-    if any(root in path.parents for root in project_roots(settings)):
-        if verify:
-            directory_identity(path)
-        return path
-    raise ValueError("Choose a project beneath home, the system temporary directory or a configured project root")
+@contextmanager
+def open_project(project, root, expected_root=None, expected_project=None):
+    """Open the canonical project relative to its verified trusted root."""
+    project, root = workspace_path(project), workspace_path(root)
+    if root not in project.parents:
+        raise ValueError("A project must be beneath a trusted root")
+    root_fd = open_absolute_dir(root)
+    try:
+        info = os.fstat(root_fd)
+        root_identity = [info.st_dev, info.st_ino]
+        if expected_root is not None and root_identity != expected_root:
+            raise ValueError("The trusted root changed; register it again locally")
+        # Walk anchored directory FDs with O_NOFOLLOW. Every component must already
+        # be a directory on the supplied path, so symlink aliases cannot canonicalize to a grant.
+        fd = open_directory(root_fd, project.relative_to(root).parts)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid():
+                raise ValueError("Project directory must belong to this user")
+            identity = [info.st_dev, info.st_ino]
+            if expected_project is not None and identity != expected_project:
+                raise ValueError("The authorized directory changed; reauthorize it locally")
+            yield fd, root_identity, identity
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise ValueError("Cannot verify the project mount boundary")
 
 
 class Scope:
@@ -132,12 +192,12 @@ class Scope:
         return target
 
 
-def snapshot(project, destination, scope, check, identity):
+def snapshot(project, destination, scope, check, identity, trusted_root, root_identity):
     """Traverse using anchored directory FDs. Copy only scoped regular files."""
     destination.mkdir(mode=0o700)
     total_bytes = files = scanned = 0
 
-    def copy_dir(fd, prefix):
+    def copy_dir(fd, prefix, project_mount):
         nonlocal total_bytes, files, scanned
         with os.scandir(fd) as entries:
             for entry in entries:
@@ -153,13 +213,15 @@ def snapshot(project, destination, scope, check, identity):
                 if entry.is_dir(follow_symlinks=False) and scope.may_descend(name):
                     child = os.open(entry.name, DIRECTORY_FLAGS, dir_fd=fd)
                     try:
-                        copy_dir(child, name + "/")
+                        if mount_id(child) == project_mount:
+                            copy_dir(child, name + "/", project_mount)
                     finally:
                         os.close(child)
                 elif entry.is_file(follow_symlinks=False) and scope.includes(name):
                     with os.fdopen(os.open(entry.name, FILE_FLAGS, dir_fd=fd), "rb") as source:
                         info = os.fstat(source.fileno())
-                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                or mount_id(source.fileno()) != project_mount):
                             continue
                         if info.st_size > MAX_FILE:
                             raise ValueError(f"Authorized file exceeds 2 MiB: {name}")
@@ -175,14 +237,9 @@ def snapshot(project, destination, scope, check, identity):
                     target.write_bytes(content)
                     target.chmod(0o700 if info.st_mode & stat.S_IXUSR else 0o600)
 
-    root = open_absolute_dir(project)
-    try:
-        info = os.fstat(root)
-        if info.st_uid != os.getuid() or [info.st_dev, info.st_ino] != identity:
-            raise ValueError("The authorized directory changed; reauthorize it locally")
-        copy_dir(root, "")
-    finally:
-        os.close(root)
+    check()
+    with open_project(project, trusted_root, root_identity, identity) as (fd, _, _):
+        copy_dir(fd, "", mount_id(fd))
 
 
 def inventory(root, scope, check):
@@ -209,13 +266,15 @@ def inventory(root, scope, check):
     return found
 
 
-def save_text(root, scope, name, content, check):
+def save_text(root, scope, name, content, check, *, limit=131072):
     target = scope.path(root, name)
     data = content.encode()
-    if len(data) > 131072:
-        raise ValueError("One write is limited to 128 KiB")
+    if len(data) > limit:
+        raise ValueError(f"Resulting file exceeds the {limit // 1024} KiB write limit")
     current = inventory(root, scope, check)
     old = current.get(name)
+    if old and target.read_bytes() == data:
+        return {"path": name, "bytes_written": 0, "changed": False}
     if len(current) + (old is None) > MAX_FILES:
         raise ValueError("Workspace file limit reached")
     if sum(info.st_size for info in current.values()) + len(data) - (
@@ -232,21 +291,83 @@ def save_text(root, scope, name, content, check):
             temp.replace(target)
         finally:
             temp.unlink(missing_ok=True)
-    return {"path": name, "bytes_written": len(data)}
+    return {"path": name, "bytes_written": len(data), "changed": True}
 
 
-def apply_diff(root, scope, patch, check, timeout):
-    if not patch.startswith("diff --git ") or len(patch.encode()) > 131072:
-        raise ValueError("Pass a Git unified diff of at most 128 KiB")
+def edit_text(root, scope, path, match, text, check, *, position=None):
+    if not match:
+        raise ValueError("Provide non-empty exact text")
+    if len(text.encode()) > 131072:
+        raise ValueError("One edit is limited to 128 KiB of new text")
+    target = scope.path(root, path)
+    original = target.read_bytes().decode("utf-8")
+    start = original.find(match)
+    if start < 0:
+        raise ValueError("Exact text was not found. Read the target lines or use replace_lines.")
+    if original.find(match, start + 1) >= 0:
+        raise ValueError("Exact text occurs more than once. Use a longer unique match.")
+    end = start + len(match)
+    if position == "before":
+        end = start
+    elif position == "after":
+        start = end
+    return save_text(root, scope, path, original[:start] + text + original[end:], check,
+                     limit=MAX_FILE)
+
+
+def source_lines(data):
+    return io.StringIO(data.decode("utf-8"), newline="").readlines()
+
+
+def source_revision(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def edit_lines(root, scope, path, start, end, revision, text, check):
+    """Replace an exact interval in the file revision the model inspected."""
+    data = scope.path(root, path).read_bytes()
+    if source_revision(data) != revision:
+        raise ValueError("File revision has changed. Read the target lines again.")
+    lines = source_lines(data)
+    if not 1 <= start <= end <= len(lines):
+        raise ValueError("Line range must be within the file and use inclusive one-based lines")
+    if len(text.encode()) > 131072:
+        raise ValueError("One edit is limited to 128 KiB of new text")
+    return save_text(root, scope, path, "".join(lines[:start - 1]) + text + "".join(lines[end:]),
+                     check, limit=MAX_FILE)
+
+
+def apply_diff(root, scope, patch, check, timeout, *, validate_candidate=None):
+    payload = patch.encode()
+    if not payload.endswith(b"\n"):
+        payload += b"\n"
+    if len(payload) > 128 * 1024:
+        raise ValueError("Patch exceeds 128 KiB. Split it into smaller diffs.")
+    headers = payload.split(b"\n", 2)
+    plain_diff = headers[0].startswith(b"--- ") and headers[1].startswith(b"+++ ")
+    if not payload.startswith(b"diff --git ") and not plain_diff:
+        raise ValueError(
+            "Expected a unified diff starting with 'diff --git' or '---' and '+++' "
+            "file headers. Pass the raw diff or use write_file for one authorized file."
+        )
     with tempfile.TemporaryDirectory(dir=root.parent, prefix="patch-") as directory:
         candidate = Path(directory) / "candidate"
         shutil.copytree(root, candidate)
-        command = [system_tool("git"), "apply", "--whitespace=nowarn", "-"]
-        rc, output, _ = sandbox(candidate, command, write=True, timeout=timeout,
-                                check=check, stdin=patch.encode())
+        command = [system_tool("git"), "apply", "--whitespace=nowarn"]
+        started = time.monotonic()
+        rc, output, _ = sandbox(candidate, [*command, "-"], write=True, timeout=timeout,
+                                check=check, stdin=payload)
+        remaining = timeout - (time.monotonic() - started)
+        if rc and b"corrupt patch at line " in output and remaining > 0:
+            # Recount can misread file headers in a plain multi-file diff.
+            rc, output, _ = sandbox(candidate, [*command, "--recount", "-"], write=True,
+                                    timeout=remaining, check=check, stdin=payload)
         if rc:
-            raise ValueError(output.decode(errors="replace")[-2000:] or "git apply failed")
+            detail = output.decode(errors="replace").strip()[-2000:] or "git apply failed"
+            raise PatchRejected(detail)
         inventory(candidate, scope, check)
+        if validate_candidate is not None:
+            validate_candidate(candidate)
         original = Path(directory) / "original"
         root.rename(original)
         try:
@@ -257,8 +378,7 @@ def apply_diff(root, scope, patch, check, timeout):
     return {"applied": True}
 
 
-def build_diff(task_dir, scope, check, timeout):
-    original, work = task_dir / "baseline", task_dir / "workspace"
+def changed_files(original, work, scope, check):
     before = inventory(original, scope, check)
     after = inventory(work, scope, check)
     changed = []
@@ -271,6 +391,11 @@ def build_diff(task_dir, scope, check, timeout):
         elif (bool(before[name].st_mode & stat.S_IXUSR) != bool(after[name].st_mode & stat.S_IXUSR)
               or (original / name).read_bytes() != (work / name).read_bytes()):
             changed.append({"path": name, "change": "modified"})
+    return changed
+
+
+def build_diff(task_dir, scope, check, timeout):
+    changed = changed_files(task_dir / "baseline", task_dir / "workspace", scope, check)
     if not changed:
         return changed, b""
     rc, patch, _ = run(

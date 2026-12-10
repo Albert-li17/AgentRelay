@@ -1,5 +1,4 @@
 """Regression tests for installation-local settings and legacy queue data."""
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,8 +9,8 @@ from unittest.mock import patch
 
 from local_worker import ollama_api
 from local_worker.server import Queue
-from local_worker.settings import PREFERRED, Settings, default_data_dir, load_settings
-from local_worker.workspace import project_path
+from local_worker.settings import default_data_dir
+from local_worker.workspace import workspace_path
 
 
 class PortabilityTest(unittest.TestCase):
@@ -53,15 +52,14 @@ class PortabilityTest(unittest.TestCase):
 
     def test_project_paths_preserve_protected_directories(self):
         home = Path.home().resolve()
-        for path in (home, home / ".ssh" / "work", Path("/tmp/example/.claude/work")):
+        for path in (home / ".ssh" / "work", Path("/tmp/example/.claude/work")):
             with self.subTest(path=path), self.assertRaises(ValueError):
-                project_path(path, verify=False)
-        settings = replace(Settings(), project_roots=(Path("/work"),))
-        self.assertEqual(project_path("/work/example", verify=False, settings=settings), Path("/work/example"))
-        with self.assertRaises(ValueError):
-            project_path("/work/example", verify=False)
-        with self.assertRaises(ValueError):
-            project_path("/work/worker", verify=False, settings=settings, data_dir=Path("/work/worker/data"))
+                workspace_path(path)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = Queue(root / "state")
+            with self.assertRaisesRegex(ValueError, "Worker data"):
+                queue.authorize(str(root), ["*.py"], "read")
 
     def test_data_directory_rejects_symlink_before_creating_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -73,38 +71,9 @@ class PortabilityTest(unittest.TestCase):
                 Queue(root / "link" / "new" / "state")
             self.assertFalse((real / "new").exists())
 
-    def test_discovery_prefers_legacy_model_and_never_uses_cloud(self):
-        tags = [
-            {"name": "qwen:cloud", "size": 20},
-            {"name": "qwen:remote", "size": 10},
-            {"name": "qwen:small", "size": 30},
-            {"name": PREFERRED, "size": 40},
-        ]
-
-        def request(path, body=None):
-            if path == "/api/tags":
-                return {"models": tags}
-            if body["model"] == "qwen:remote":
-                return {"api_version": "test", "remote_host": "example"}
-            return {"capabilities": ["tools"]}
-
-        self.assertEqual(ollama_api.discover(request)["name"], PREFERRED)
-        tags.pop()
-        self.assertEqual(ollama_api.discover(request)["name"], "qwen:small")
-        with self.assertRaises(RuntimeError):
-            ollama_api.discover(request, "qwen:remote")
-
-    def test_inference_threads_are_optional_and_loopback_is_fixed(self):
-        model = {"name": "qwen:small"}
-        self.assertNotIn("num_thread", ollama_api.chat_payload(model, [])["options"])
-        self.assertEqual(ollama_api.chat_payload(model, [], threads=4)["options"]["num_thread"], 4)
+    def test_inference_transport_is_pinned_to_loopback(self):
         with patch.object(ollama_api.http.client, "HTTPConnection") as connection:
             connection.return_value.getresponse.side_effect = TimeoutError
             with self.assertRaises(TimeoutError):
-                ollama_api.call("/api/tags", port=12345)
-            connection.assert_called_once_with("127.0.0.1", 12345, timeout=180)
-        with tempfile.TemporaryDirectory() as directory:
-            settings_path = Path(directory) / "settings.json"
-            settings_path.write_text('{"host":"example"}')
-            with self.assertRaises(ValueError):
-                load_settings(Path(directory))
+                ollama_api.call("/api/tags")
+            connection.assert_called_once_with("127.0.0.1", 11434, timeout=180)

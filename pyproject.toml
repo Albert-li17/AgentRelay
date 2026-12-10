@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-worker"
-version = "1.2.0"
-description = "Sandboxed local Qwen delegation for MCP-compatible coding agents"
+version = "1.3.0"
+description = "Sandboxed local Worker delegation for Codex using TEC 1.0"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
@@ -24,8 +24,9 @@ include = ["local_worker", "local_worker.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
+"local_worker" = ["model-profiles.json", "schemas/*.json"]
 "local_worker.adapters" = [
-    "assets/*.md",
-    "assets/*-skills/*/SKILL.md",
+    "assets/codex.md",
+    "assets/codex-skills/*/SKILL.md",
     "assets/codex-skills/*/agents/*.yaml",
 ]

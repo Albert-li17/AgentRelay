@@ -7,10 +7,11 @@ import tempfile
 import threading
 import time
 
-from . import ollama_api
 from .isolation import GIT_ENV, run, sandbox, system_tool
+from . import ollama_api
 from .server import Agent, MCP_TOOLS, Queue, TERMINAL
 from .settings import launch_args
+
 
 def ensure(condition, message):
     if not condition:
@@ -83,10 +84,10 @@ class RecordedOllama(Agent):
         case = self.task["objective"]
         self.response_number += 1
         is_deep = case == "deep"
-        ensure(body["think"] is is_deep, "Incorrect thinking mode")
+        ensure(body.get("think", False) is is_deep, "Incorrect thinking mode")
         ensure(body["options"] == {"num_ctx": 16384 if is_deep else 8192,
                                    "num_predict": 8192 if is_deep else 4096,
-                                   "temperature": 0.2}, "Incorrect inference options")
+                                   "temperature": 0.2, "num_thread": 8}, "Incorrect inference options")
         action = next(self.actions)
         if case == "json":
             ensure(body.get("format") == "json", "JSON fallback was not enabled")
@@ -127,7 +128,7 @@ class RecordedOllama(Agent):
 def offline():
     with tempfile.TemporaryDirectory(prefix="local-worker-offline-") as directory:
         root = Path(directory)
-        queue = Queue(root / "worker" / "state")
+        queue = Queue(root / "state")
         private = root / "private.txt"
         private.write_text("test-only sentinel", encoding="utf-8")
         projects = {}
@@ -163,6 +164,8 @@ def offline():
             "    else: raise AssertionError('unexpected permission')\n", encoding="utf-8")
         jobs = {case: queue.delegate(str(projects[case]), case, ["Fixture acceptance criteria"],
                                       45, 10, "test", mode="deep" if case == "deep" else "fast",
+                                      test_command=["python3", "-m", "unittest", "discover", "-v"]
+                                      if case in {"create", "repair", "json", "deep", "recovery"} else None,
                                       launch=False)["task_id"]
                 for case in ("create", "repair", "security", "json", "deep", "recovery", "limit")}
         # Older queued tasks lack a stored mode; they should use the current Fast default.
@@ -238,10 +241,8 @@ def mcp_transport(queue):
     with tempfile.TemporaryDirectory(prefix="local-worker-mcp-") as directory:
         project = str(Path(directory))
         queue.authorize(project, ["*.py"], "read")
-        proc = subprocess.Popen(
-            launch_args("--data-dir", queue.data_dir, "serve"),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
-        )
+        proc = subprocess.Popen(launch_args("--data-dir", queue.base.parent, "serve"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, bufsize=1)
         task_id = None
         try:
             def call(number, method, params):
@@ -258,6 +259,12 @@ def mcp_transport(queue):
             call(1, "initialize", {"protocolVersion": "2025-11-25"})
             tools = call(2, "tools/list", {})["tools"]
             ensure({t["name"] for t in tools} == set(MCP_TOOLS), "Missing MCP tools")
+            delegate = next(tool for tool in tools if tool["name"] == "delegate_task")
+            ensure("contract" in delegate["inputSchema"]["properties"], "Missing TEC schema")
+            reply = tool(8, "delegate_task", {"contract": {"version": "0.0"}})
+            rejected = json.loads(reply["content"][0]["text"])
+            ensure(not reply.get("isError") and rejected["tec"]["status"] == "rejected",
+                   "MCP did not return a structured contract rejection")
             status = json.loads(tool(3, "worker_status", {})["content"][0]["text"])
             ensure(status["sandbox"] == "ready", str(status))
             delegation = tool(4, "delegate_task", {"workdir": project,

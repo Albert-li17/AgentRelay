@@ -5,4 +5,4 @@ description: Switch the current Codex session to Hybrid Deep when explicitly sel
 
 # Hybrid Deep
 
-Set the active mode to Hybrid Deep until the user switches. Confirm with "Active mode is Hybrid Deep." For suitable tasks in authorized projects, use the local-worker MCP with `delegate_task` and `mode="deep"`. Codex coordinates and verifies the work.
+Set the active mode to Hybrid Deep until the user switches. Confirm with "Active mode is Hybrid Deep." Follow the shared `$local-worker` instructions and set TEC `profile="deep"` for delegated tasks.

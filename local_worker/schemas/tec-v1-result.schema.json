@@ -1,0 +1,333 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Local Worker TEC 1.0 result",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "string",
+      "enum": [
+        "1.0"
+      ]
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "rejected",
+        "succeeded",
+        "needs_review",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "synchronized": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "write_scope": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 900
+          },
+          "maxItems": 64,
+          "minItems": 0
+        }
+      },
+      "required": [
+        "project",
+        "snapshot_id",
+        "synchronized",
+        "write_scope"
+      ],
+      "additionalProperties": false
+    },
+    "deliverables": {
+      "type": "object",
+      "properties": {
+        "modified_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 900
+              },
+              "change": {
+                "type": "string",
+                "enum": [
+                  "added",
+                  "modified",
+                  "deleted"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "change"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 4000,
+          "minItems": 0
+        },
+        "patch": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 900
+            },
+            "strip": {
+              "type": "integer"
+            },
+            "bytes": {
+              "type": "integer"
+            },
+            "valid": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "strip",
+            "bytes",
+            "valid"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "modified_files",
+        "patch"
+      ],
+      "additionalProperties": false
+    },
+    "validation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "test",
+              "check"
+            ]
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "executed": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "passed": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "duration_seconds": {
+            "type": "number"
+          },
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "exit_code",
+          "executed",
+          "passed",
+          "duration_seconds",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 3,
+      "minItems": 0
+    },
+    "integrity": {
+      "type": "object",
+      "properties": {
+        "original_tests_preserved": {"type": ["boolean", "null"]},
+        "python_files_validated": {"type": ["integer", "null"], "minimum": 0},
+        "python_syntax_passed": {"type": ["boolean", "null"]}
+      },
+      "required": ["original_tests_preserved", "python_files_validated", "python_syntax_passed"],
+      "additionalProperties": false
+    },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "unverified"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 900
+            },
+            "maxItems": 64,
+            "minItems": 0
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "evidence"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 12,
+      "minItems": 0
+    },
+    "unfulfilled": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$"
+      },
+      "maxItems": 12,
+      "minItems": 0
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "elapsed_seconds": {
+          "type": "number"
+        },
+        "queue_seconds": {
+          "type": "number"
+        },
+        "inference_calls": {
+          "type": "integer"
+        },
+        "tool_calls": {
+          "type": "integer"
+        },
+        "repeated_tool_calls": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "elapsed_seconds",
+        "queue_seconds",
+        "inference_calls",
+        "tool_calls",
+        "repeated_tool_calls"
+      ],
+      "additionalProperties": false
+    },
+    "failure": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": [
+            "invalid_contract",
+            "authorization",
+            "workspace_conflict",
+            "snapshot_mismatch",
+            "dependency",
+            "sandbox",
+            "inference",
+            "tool",
+            "validation",
+            "budget",
+            "model_limit",
+            "review",
+            "cancelled"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "recovery": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400
+          },
+          "maxItems": 4,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "category",
+        "message",
+        "recovery"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "version",
+    "task_id",
+    "status",
+    "workspace",
+    "deliverables",
+    "validation",
+    "integrity",
+    "acceptance",
+    "unfulfilled",
+    "metrics",
+    "failure"
+  ],
+  "additionalProperties": false
+}

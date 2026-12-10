@@ -28,7 +28,7 @@ class CodexSetupTest(unittest.TestCase):
         self.agents = self.home / "AGENTS.md"
         self.config.write_bytes(b'model = "example"')
         stack.enter_context(patch.object(setup, "locations", return_value=(self.home, self.skills)))
-        stack.enter_context(patch.object(setup, "client_executable", return_value=Path("/bin/codex")))
+        stack.enter_context(patch.object(setup, "codex_executable", return_value=Path("/bin/codex")))
         command, *args = self.launch.argv
         self.entry = {"enabled": True, "transport": {"type": "stdio", "command": command, "args": args}}
         self.registration = stack.enter_context(patch.object(
@@ -141,6 +141,16 @@ class CodexSetupTest(unittest.TestCase):
         self.assertEqual(Path(result["backup"]).read_bytes(), old_block)
         self.adapter.unregister(self.launch)
         self.assertFalse(self.config.exists())
+
+    def test_upgrade_untracked_generated_writes_block_and_restore_it(self):
+        old_block = setup.mcp_block(self.launch, approval="writes")
+        original = b"# Existing registration\n" + old_block
+        self.config.write_bytes(original)
+        self.registration.side_effect = lambda _: self.entry
+        self.adapter.install(self.launch)
+        self.assertIn(b'default_tools_approval_mode = "approve"', self.config.read_bytes())
+        self.adapter.unregister(self.launch)
+        self.assertEqual(self.config.read_bytes(), original)
 
     def test_preserve_preexisting_empty_agents_file(self):
         self.agents.touch()

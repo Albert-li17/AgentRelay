@@ -2,19 +2,23 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-from .adapters import Launch, SERVER_NAME, adapters, client_executable, integrate
+from .adapters import Launch, codex_executable
+from .adapters.codex import CodexAdapter, matches, registered_worker
+from .benchmark import contract_for_case, run_benchmark
+from .inference import DEFAULT_MODE, MODES, config_id, load_config
+from .model_setup import activate, check_models, rollback
+from .ollama_api import probe_model
 from .isolation import Deadline, GIT_ENV, probe, sandbox, system_tool
-from .ollama_api import DEFAULT_MODE, MODES, probe_model
-from .server import PROFILES, Queue, TERMINAL, atomic_json, lock, mcp
-from .settings import VERSION, default_data_dir, legacy_data_dir, load_settings, prepare_directory
+from .server import PROFILES, Queue, TERMINAL, lock, mcp
+from .settings import VERSION, default_data_dir, legacy_data_dir, prepare_directory
 from .verify import mcp_transport, offline
 
 
@@ -27,7 +31,7 @@ def wait_for(queue, task_id):
 
 
 def live_smoke(queue, mode=DEFAULT_MODE, *, mcp_tool=None):
-    directory = Path(tempfile.mkdtemp(prefix="local-worker-validation-"))
+    directory = Path(tempfile.mkdtemp(prefix="local-worker-validation-")).resolve()
     creation = directory / "creation"
     repair = directory / "repair"
     creation.mkdir()
@@ -39,33 +43,24 @@ def live_smoke(queue, mode=DEFAULT_MODE, *, mcp_tool=None):
         "class LabelTest(unittest.TestCase):\n"
         "    def test_normalize(self):\n"
         "        self.assertEqual(normalize('  HELLO  '), 'hello')\n", encoding="utf-8")
+    profile = queue.model_config()["profiles"][mode]
     reports = []
-    cases = [
-        (creation, "Create arithmetic.py exposing clamp(value, lower, upper) and "
-         "test_arithmetic.py using unittest. Run the tests through tool calling.",
-         ["Clamp handles values below, inside and above its bounds.",
-          "The test file covers all three cases and python3 -m unittest discover -v passes."]),
-        (repair, "Run the existing unittest to reproduce the bug. Identify and fix it in labels.py. "
-         "Keep the original test and run it again.",
-         ["The test initially fails. normalize strips whitespace and lowercases text.",
-          "The original test passes after the fix."]),
-    ]
+    cases = [(creation, "A"), (repair, "B")]
     try:
-        for index, (project, objective, acceptance) in enumerate(cases):
-            patterns = ["*.py"] if index == 0 else ["labels.py", "test_labels.py"]
-            queue.authorize(str(project), patterns, "test")
-            args = {"workdir": str(project), "objective": objective, "acceptance": acceptance,
-                    "timeout_seconds": 1200, "max_iterations": 16, "permissions": "test",
-                    "mode": mode}
-            queued = mcp_tool("delegate_task", args) if mcp_tool else queue.delegate(**args)
+        for project, case in cases:
+            contract = contract_for_case(f"{mode}-{case}", project)
+            queue.authorize(str(project), contract["scope"]["read"], "test",
+                            test_command=contract["validation"][0]["argv"])
+            queued = (mcp_tool("delegate_task", {"contract": contract}) if mcp_tool
+                      else queue.submit_contract(contract))
             task_id = queued["task_id"]
             result = wait_for(queue, task_id)
             if mcp_tool:
                 result = mcp_tool("get_task_result", {"task_id": task_id})
             verified = False
             if (result["status"] == "succeeded" and result.get("patch")
-                    and result.get("model")
-                    and result.get("tool_protocol") == "native" and result.get("mode") == mode
+                    and result.get("model", "").casefold() == profile["model"].casefold()
+                    and result.get("tool_protocol") in {"native", "json"} and result.get("mode") == mode
                     and result.get("tool_call_count", 0) >= 3):
                 patch = result["patch"]
                 subprocess.run([system_tool("git"), "apply", "--check", "-p2", patch["path"]],
@@ -73,7 +68,7 @@ def live_smoke(queue, mode=DEFAULT_MODE, *, mcp_tool=None):
                 subprocess.run([system_tool("git"), "apply", "-p2", patch["path"]],
                                cwd=project, env=GIT_ENV, check=True, timeout=10)
                 rc, output, _ = sandbox(project, [system_tool("python3"), "-m", "unittest", "discover", "-v"])
-                if index == 0:
+                if case == "A":
                     expected = {"arithmetic.py", "test_arithmetic.py"}
                     history_ok = any(t["purpose"] == "test" and t["exit_code"] == 0
                                      for t in result["tests"])
@@ -89,19 +84,15 @@ def live_smoke(queue, mode=DEFAULT_MODE, *, mcp_tool=None):
                             and expected == {entry["path"] for entry in result["modified_files"]})
             reports.append({"scenario": project.name, "verified": verified, "result": result})
     finally:
-        for project, _, _ in cases:
+        for project, _ in cases:
             queue.revoke(str(project))
     return {"project_root": str(directory), "via_codex": mcp_tool is not None, "mode": mode,
             "verified": all(r["verified"] for r in reports)
             and len(reports) == 2, "scenarios": reports}
 
 
-def check_platform():
-    if sys.platform != "linux":
-        raise RuntimeError("Run Local Worker inside Linux, WSL2 or a Linux VM with user namespaces")
-
-
 def doctor(data_dir):
+    executable = codex_executable()
     report = {
         "platform": platform.system(), "architecture": platform.machine(),
         "wsl": "microsoft" in platform.release().casefold(),
@@ -109,7 +100,7 @@ def doctor(data_dir):
         "system_tools": {name: system_tool(name, required=False)
                          for name in ("bwrap", "git", "prlimit", "python3", "node")},
         "ollama_cli": shutil.which("ollama"),
-        "clients": sorted(name for name, adapter in adapters().items() if adapter.available()),
+        "clients": ["codex"] if executable else [],
     }
     legacy = legacy_data_dir()
     if data_dir != legacy and (legacy / "server.py").is_file():
@@ -127,30 +118,91 @@ def doctor(data_dir):
     return report
 
 
-def configure(queue, args):
-    path = queue.data_dir / "settings.json"
-    with lock(queue.base / "settings.lock"):
-        current = load_settings(queue.data_dir)
-        proposed = {
-            "model": current.model if args.model is None else None if args.model == "auto" else args.model,
-            "port": current.port if args.port is None else args.port,
-            "threads": current.threads if args.threads is None else args.threads or None,
-            "project_roots": [str(root) for root in current.project_roots]
-            if args.project_root is None else args.project_root,
-        }
-        # Parse against the same schema the MCP server uses before replacing settings.
-        with tempfile.TemporaryDirectory(dir=queue.data_dir) as directory:
-            candidate = Path(directory)
-            atomic_json(candidate / path.name, proposed)
-            load_settings(candidate)
-        atomic_json(path, proposed)
-    return proposed
-
-
 def self_test():
     with tempfile.TemporaryDirectory(prefix="local-worker-self-test-") as directory:
-        queue = Queue(Path(directory) / "worker" / "state")
+        queue = Queue(Path(directory).resolve() / "state")
         return {"offline": offline(), "mcp_transport": mcp_transport(queue)}
+
+
+def codex_setup(args, data_dir):
+    command = args.command
+    if command == "doctor":
+        report = doctor(data_dir)
+        return report, int(report["sandbox"] != "ready")
+    if command in {"unregister", "unregister-codex"}:
+        with lock(prepare_directory(data_dir) / "setup.lock"):
+            result = CodexAdapter().unregister(Launch(data_dir))
+        return ({"codex": result} if command == "unregister" else result), 0
+    report = doctor(data_dir)
+    if report["sandbox"] != "ready":
+        return report, 1
+    if command == "setup" and (args.client == "none" or (args.client == "auto" and not report["clients"])):
+        report["integrations"] = {}
+        return report, 0
+    with lock(prepare_directory(data_dir) / "setup.lock"):
+        result = CodexAdapter().install(Launch(data_dir))
+    if command == "setup":
+        report["integrations"] = {"codex": result}
+        return report, 0
+    return result, 0
+
+
+def models_command(queue, args):
+    if args.action == "show":
+        config = queue.model_config()
+        return {"model_config_id": config_id(config), **config}, 0
+    if args.action == "check":
+        result = check_models(load_config(args.config) if args.config else queue.model_config())
+        return result, int(not result["compatible"])
+    if args.action == "activate":
+        return activate(queue, load_config(args.config), args.report), 0
+    return rollback(queue), 0
+
+
+def dispatch(args, data_dir):
+    command = args.command
+    if command in {"doctor", "setup", "install-codex", "unregister-codex", "unregister"}:
+        return codex_setup(args, data_dir)
+    if command == "self-test":
+        return self_test(), 0
+    queue = Queue(prepare_directory(data_dir) / "state")
+    if command == "serve":
+        mcp(queue)
+        return None, 0
+    if command == "models":
+        return models_command(queue, args)
+    if command == "probe":
+        result = probe_model(args.mode, queue.model_config()["profiles"][args.mode])
+        return result, int(not (result["native_tool_round_trip"] or result["structured_json_verified"]))
+    if command == "benchmark":
+        candidate = Queue(queue.base, model_config=load_config(args.model_config)) if args.model_config else queue
+        result = run_benchmark(candidate)
+        return result, int(not result["passed"])
+    if command == "live-smoke":
+        result = live_smoke(queue, args.mode)
+        return result, int(not result["verified"])
+    if command == "verify-codex":
+        from .adapters.codex_verify import codex_client
+
+        executable = codex_executable()
+        if executable is None:
+            raise ValueError("Codex was not found on PATH or in ~/.local/bin")
+        if not matches(registered_worker(executable), Launch(data_dir).argv):
+            raise ValueError("Codex's user registration does not match this Worker data directory")
+        result = codex_client(executable, queue, live=(
+            lambda tool: live_smoke(queue, args.mode, mcp_tool=tool)) if args.live else None)
+        return result, int(args.live and not result["verified"])
+    commands = {
+        "authorize": lambda: queue.authorize(args.project, args.allow, args.permissions,
+                                             test_command=args.test_command),
+        "revoke": lambda: queue.revoke(args.project),
+        "trust-root": lambda: queue.trust_root(args.root),
+        "untrust-root": lambda: queue.untrust_root(args.root),
+        "roots": queue.list_roots,
+        "status": queue.status,
+        "projects": queue.policies,
+    }
+    return commands[command](), 0
 
 
 def main():
@@ -164,30 +216,43 @@ def main():
     authorize.add_argument("project")
     authorize.add_argument("--allow", action="append", required=True)
     authorize.add_argument("--permissions", choices=PROFILES, default="test")
-    sub.add_parser("revoke", help="Remove project authorization and cancel its jobs").add_argument("project")
-    for command in ("status", "projects", "install-codex", "unregister-codex", "install-claude",
-                    "unregister-claude", "verify-claude", "self-test", "doctor", "mcp-config", "serve"):
+    authorize.add_argument("--test-command", type=json.loads, metavar="JSON_ARGV",
+                           help="Fix the authorized test argv for this project")
+    revoke = sub.add_parser("revoke", help="Remove project authorization and cancel its jobs")
+    revoke.add_argument("project")
+    trust = sub.add_parser("trust-root", help="Allow explicit project grants beneath a directory")
+    trust.add_argument("root")
+    untrust = sub.add_parser("untrust-root", help="Remove a configured root and revoke its project grants")
+    untrust.add_argument("root")
+    sub.add_parser("roots", help="List default and configured project roots")
+    for command in ("status", "projects", "install-codex", "unregister-codex", "self-test", "doctor", "serve"):
         sub.add_parser(command)
-    sub.add_parser("setup", help="Check isolation and install the detected or selected adapter").add_argument(
-        "--client", default="auto", help="auto, codex, claude, none, or an installed adapter")
-    sub.add_parser("unregister", help="Remove one installed client integration").add_argument(
-        "--client", required=True)
-    settings = sub.add_parser("configure", help="Set local Ollama options and additional project roots")
-    settings.add_argument("--model", help="Local Qwen tag, or auto")
-    settings.add_argument("--port", type=int, help="Ollama port on 127.0.0.1")
-    settings.add_argument("--threads", type=int, help="Thread count, or 0 for Ollama's default")
-    roots = settings.add_mutually_exclusive_group()
-    roots.add_argument("--project-root", action="append", help="Replace additional project roots")
-    roots.add_argument("--clear-project-roots", action="store_const", const=[], dest="project_root")
+    sub.add_parser("setup", help="Check isolation and configure Codex when available").add_argument(
+        "--client", choices=("auto", "codex", "none"), default="auto")
+    sub.add_parser("unregister", help="Remove the managed Codex integration").add_argument(
+        "--client", choices=("codex",), default="codex")
+    bench = sub.add_parser("benchmark", help="Run the six isolated TEC fixtures")
+    bench.add_argument("--model-config", type=Path, help="Test candidate profiles without activating them")
+    models = sub.add_parser("models", help="Inspect, validate, activate or roll back model profiles")
+    actions = models.add_subparsers(dest="action", required=True)
+    actions.add_parser("show", help="Display the effective profiles")
+    check = actions.add_parser("check", help="Probe both tool protocols and context settings")
+    check.add_argument("--config", type=Path)
+    select = actions.add_parser("activate", help="Activate a previously benchmarked configuration")
+    select.add_argument("--config", type=Path, required=True)
+    select.add_argument("--report", type=Path, required=True)
+    actions.add_parser("rollback", help="Restore the previous working configuration")
     for command in ("probe", "live-smoke", "verify-codex"):
         action = sub.add_parser(command)
         action.add_argument("--mode", choices=MODES, default=DEFAULT_MODE)
         if command == "verify-codex":
-            action.add_argument("--live", action="store_true", help="Also run the real Qwen edit/test/repair checks")
+            action.add_argument("--live", action="store_true",
+                                help="Run the configured local model's edit/test/repair checks through Codex")
     args = parser.parse_args()
     data_dir = args.data_dir.expanduser().absolute()
     try:
-        check_platform()
+        if sys.platform != "linux":
+            raise RuntimeError("Run Local Worker inside Linux, WSL2 or a Linux VM with user namespaces")
         result, code = dispatch(args, data_dir)
         if result is not None:
             print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -195,61 +260,3 @@ def main():
     except (OSError, ValueError, RuntimeError, Deadline, subprocess.SubprocessError) as exc:
         print(f"local-worker: {exc}", file=sys.stderr)
         return 1
-
-
-def dispatch(args, data_dir):
-    command = args.command
-    if command == "doctor":
-        result = doctor(data_dir)
-        return result, int(result["sandbox"] != "ready")
-    if command == "mcp-config":
-        return {"mcpServers": {SERVER_NAME: Launch(data_dir).stdio()}}, 0
-    if command == "self-test":
-        return self_test(), 0
-    if command in {"setup", "install-codex", "install-claude"}:
-        report = doctor(data_dir)
-        if report["sandbox"] != "ready":
-            return report, 1
-        if command == "setup":
-            integrations = integrate("install", args.client, data_dir) if args.client != "none" else {}
-            report["integrations"] = integrations
-            return report, int(any("error" in result for result in integrations.values()))
-        client = command.removeprefix("install-")
-        return integrate("install", client, data_dir)[client], 0
-    if command.startswith("unregister"):
-        client = args.client if command == "unregister" else command.removeprefix("unregister-")
-        result = integrate("unregister", client, data_dir)
-        return (result if command == "unregister" else result[client]), 0
-    if command == "verify-claude":
-        from .adapters.claude import ClaudeAdapter
-
-        return ClaudeAdapter().verify(Launch(data_dir)), 0
-    queue = Queue(prepare_directory(data_dir) / "state")
-    if command == "serve":
-        mcp(queue)
-        return None, 0
-    if command == "verify-codex":
-        from .adapters.codex import matches, registered_worker
-        from .adapters.codex_verify import codex_client
-
-        executable = client_executable("codex")
-        if executable is None:
-            raise ValueError("Codex was not found on PATH or in ~/.local/bin")
-        if not matches(registered_worker(executable), Launch(data_dir).argv):
-            raise ValueError("Codex's user registration does not match this Worker data directory")
-        result = codex_client(executable, queue, live=(
-            lambda tool: live_smoke(queue, args.mode, mcp_tool=tool)) if args.live else None)
-        return result, int(args.live and not result["verified"])
-    if command == "probe":
-        result = probe_model(args.mode, settings=queue.settings)
-        return result, int(not result["native_tool_round_trip"])
-    if command == "live-smoke":
-        result = live_smoke(queue, args.mode)
-        return result, int(not result["verified"])
-    commands = {
-        "status": queue.status, "projects": queue.policies,
-        "authorize": lambda: queue.authorize(args.project, args.allow, args.permissions),
-        "revoke": lambda: queue.revoke(args.project),
-        "configure": lambda: configure(queue, args),
-    }
-    return commands[command](), 0
