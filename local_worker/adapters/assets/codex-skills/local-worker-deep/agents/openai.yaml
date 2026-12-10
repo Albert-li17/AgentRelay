@@ -1,0 +1,5 @@
+interface:
+  display_name: "Local Worker 2 — Deep"
+  short_description: "Delegate suitable tasks to Qwen in Deep mode"
+policy:
+  allow_implicit_invocation: false

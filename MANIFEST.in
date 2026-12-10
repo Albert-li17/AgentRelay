@@ -1,0 +1,4 @@
+include .gitignore LICENSE README.md SETUP_PROMPT.md install.sh
+recursive-include local_worker/adapters/assets *.md *.yaml
+recursive-include tests test_*.py
+global-exclude *.py[cod] *.log *.jsonl *.patch *.bak

@@ -1,0 +1,45 @@
+# Worker data and installer artifacts
+state/
+tasks/
+backups/
+setup.lock
+settings.json
+local-worker-venv/
+*.log
+*.jsonl
+*.patch
+*.bak
+*.backup
+
+# User or agent credentials and configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+secrets*
+auth.json
+config.local.*
+projects.json
+config.toml
+.codex/
+.agents/
+.claude/
+.claude.json
+.mcp.json
+.aws/
+.ssh/
+.ollama/
+
+# Python and local tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage

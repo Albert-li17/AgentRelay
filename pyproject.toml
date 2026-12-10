@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-worker"
+version = "1.2.0"
+description = "Sandboxed local Qwen delegation for MCP-compatible coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = []
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+]
+
+[project.scripts]
+local-worker = "local_worker.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["local_worker", "local_worker.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"local_worker.adapters" = [
+    "assets/*.md",
+    "assets/*-skills/*/SKILL.md",
+    "assets/codex-skills/*/agents/*.yaml",
+]
